@@ -1951,6 +1951,31 @@ def get_payments_table(
                 # succeeds it. The index of the month ends up split between the two events by the "ratio", each
                 # one correcting the balance in force over its own period.
                 #
+                # [JANELA-ACUMULADA]
+                #
+                # Inheriting the window is only sound when that window is ONE month, which is the case of a monthly
+                # flow that amortizes the adjustment month by month – refer to "fincore_cli._preprocess_american". On
+                # the accumulated geometries the windows are nested rather than disjoint, all of them starting at the
+                # base date: the "amortizes_correction" false branch of "fincore_cli._preprocess_american", with a
+                # constant base and "period = i", and a free schedule configured with a growing period. There the
+                # successor's window is the accumulation since issuance, and the deferral mechanism of phase B.1
+                # composes two accumulations and counts the history twice, three times, as many times as there are
+                # advancements – the very defect the Bullet block above was fixed for.
+                #
+                # So, on a window of more than one month, the factor is the one of the stretch, measured the way the
+                # Bullet block measures it: the quotient of two accumulations of "_pl_cumulative", the lower end at the
+                # last advancement before the entry, or the zero date when there is none. That is where the nominal
+                # becomes clean, since an advancement settles the correction of the whole outstanding balance, and the
+                # regular payments in between settle it only on the slice they amortize. Both ends of the boundary are
+                # measured by "_pl_cumulative", as in "[FRONTEIRA-COMUM]": the regular payment keeps whole months on
+                # its upper end, and the advancement prorates the month in progress.
+                #
+                # Nothing moves without an advancement: the lower end is then the zero date, the accumulation up to it
+                # is one, and the window is taken as before. Nor on a window of one month, which keeps the split of the
+                # month by the ratio described above.
+                #
+                anc = next((x.date for x in reversed(amortizations[:num]) if type(x) is Amortization.Bare), amortizations[0].date)
+
                 if type(ent1) is Amortization:
                     pla = t.cast(PriceLevelAdjustment, ent1.price_level_adjustment)
                     kwc: t.Dict[str, t.Any] = {}
@@ -1958,36 +1983,28 @@ def get_payments_table(
                     kwc['base'] = pla.base_date
                     kwc['period'] = pla.period
                     kwc['shift'] = pla.shift
-                    kwc['ratio'] = decimal.Decimal(dcp) / decimal.Decimal(dct)
+                    kwc['ratio'] = _1 if pla.period > 1 and anc != amortizations[0].date else decimal.Decimal(dcp) / decimal.Decimal(dct)
 
                     f_c = vir.backend.calculate_ipca_factor(**kwc)
                     f_c.value = max(f_c.value, _1)  # Lock the price level factor.
 
-                # FIXME: the factor here is the successor's whole window, and not the stretch. Inheriting the window
-                # is only sound when that window is ONE month, which is the case of a monthly flow that amortizes the
-                # adjustment month by month – refer to "fincore_cli._preprocess_american". On the accumulated geometries
-                # the windows are nested rather than disjoint, all of them starting at issuance: the
-                # "amortizes_correction" false branch of "fincore_cli._preprocess_american", with a constant base and
-                # "period = i", and a free schedule configured
-                # with a growing period. There the deferral mechanism of phase B.1 composes two accumulations and
-                # counts the history twice, three times, as many times as there are advancements – the very defect
-                # the Bullet block above was fixed for.
-                #
-                # Measured on a monthly flow of 24 months with "amortizes_correction" false and three advancements:
-                # total correction of 248,002.49 against the 85,177.13 of the same schedule with no advancement, an
-                # excess of 162,825.36. And beware: the balance now being reported after the adjustment is collected
-                # closes that schedule on zero, so the negative balance that used to denounce this is gone. The
-                # invariant of "test_will_close_bullet_ipca_with_prepayments_on_a_zero_balance" no longer catches it
-                # on this path.
-                #
-                # The fix is the same quotient of accumulations, with "_pl_cumulative" and "_pl_stretch", and it is
-                # deliberately left for its own change, once the solution of the Bullet block is approved.
-                #
+                    # Discounts what the last advancement already settled. See "[JANELA-ACUMULADA]".
+                    if pla.period > 1 and anc != amortizations[0].date:
+                        bse = t.cast(datetime.date, pla.base_date)  # The base date of a price level adjustment is optional in the dataclass, and set here.
+
+                        f_c.value = f_c.value / max(_pl_cumulative(vir.backend, amortizations[0].date, bse, pla.shift, anc).value, _1)
+
                 else:  # Implies "type(ent1) is Amortization.Bare".
                     nxt = next((x for x in amortizations[num + 1:] if type(x) is Amortization and x.price_level_adjustment), None)
 
-                    if nxt:
-                        pla = t.cast(PriceLevelAdjustment, nxt.price_level_adjustment)
+                    # The stretch since the last advancement, on an accumulated window. See "[JANELA-ACUMULADA]".
+                    if nxt and (pla := t.cast(PriceLevelAdjustment, nxt.price_level_adjustment)).period > 1:
+                        bse = t.cast(datetime.date, pla.base_date)  # The base date of a price level adjustment is optional in the dataclass, and set here.
+
+                        f_c = _pl_stretch(vir.backend, amortizations[0].date, bse, pla.shift, anc, due)
+                        f_c.value = max(f_c.value, _1)  # Lock the price level factor.
+
+                    elif nxt:
                         kwd: t.Dict[str, t.Any] = {}
 
                         kwd['base'] = pla.base_date
