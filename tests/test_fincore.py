@@ -2669,6 +2669,71 @@ def test_wont_move_the_total_price_level_adjustment_with_a_token_prepayment():
         assert sum(x.pla for x in sched) == tot
         assert sched[-1].bal == _0
 
+def _kwa_american_accumulated_ipca():
+    '''
+    A monthly flow of 24 months with the price level adjustment accumulated: constant base date, a period that grows
+    with each payment, and the adjustment settled on the last payment only – the "amortizes_correction" false geometry
+    of "_preprocess_american", the same one of a free schedule in the IPCA convention. The windows are nested, all of
+    them starting at the base date.
+    '''
+
+    kwa: t.Dict[str, t.Any] = {}
+
+    kwa['principal'] = decimal.Decimal('1000000')
+    kwa['apy'] = decimal.Decimal('10')
+    kwa['zero_date'] = datetime.date(2020, 1, 15)
+    kwa['term'] = 24
+    kwa['vir'] = fincore.VariableIndex(code='IPCA')
+    kwa['amortizes_correction'] = False
+
+    return kwa
+
+def test_wont_move_the_total_accumulated_price_level_adjustment_with_a_token_prepayment():
+    '''
+    Accumulated adjustment on a monthly flow. Refer to "_kwa_american_accumulated_ipca".
+
+    A prepayment of one cent does not move the outstanding balance, so it cannot move the total price level adjustment
+    of the schedule. Inheriting the whole window of the successor, which on this geometry starts at the base date,
+    makes the prepayment charge the accumulation since issuance, and the deferral mechanism compose it again with the
+    successor's. It is the defect fixed on the Bullet by "test_wont_move_the_total_price_level_adjustment_with_a_token_prepayment",
+    on the branch it was left out of.
+
+    Hence the three positions: anniversary, mid-period, and the eve of the next anniversary.
+    '''
+
+    ref = [t.cast(fincore.PriceAdjustedPayment, x) for x in _get_american_payments(**_kwa_american_accumulated_ipca())]
+    tot = sum(x.pla for x in ref)
+
+    for day in (datetime.date(2021, 3, 15), datetime.date(2021, 3, 30), datetime.date(2021, 4, 14)):
+        kwa = _kwa_american_accumulated_ipca()
+
+        kwa['insertions'] = [fincore.Amortization.Bare(date=day, value=decimal.Decimal('0.01'))]
+
+        sched = [t.cast(fincore.PriceAdjustedPayment, x) for x in _get_american_payments(**kwa)]
+
+        assert sum(x.pla for x in sched) == tot
+        assert sched[-1].bal == _0
+
+def test_wont_exceed_the_accumulated_price_level_adjustment_with_prepayments():
+    '''
+    Accumulated adjustment on a monthly flow, with three prepayments. Refer to "_kwa_american_accumulated_ipca".
+
+    A prepayment only brings forward part of the debt, so the total correction of the schedule cannot exceed that of
+    the same schedule with no prepayment, whose windows already cover the whole index series of the operation. Before
+    the fix, each prepayment counted the history again.
+    '''
+
+    ref = [t.cast(fincore.PriceAdjustedPayment, x) for x in _get_american_payments(**_kwa_american_accumulated_ipca())]
+    kwa = _kwa_american_accumulated_ipca()
+
+    kwa['insertions'] = [fincore.Amortization.Bare(date=x, value=decimal.Decimal('100000')) for x in (datetime.date(2020, 9, 30), datetime.date(2021, 2, 26), datetime.date(2021, 7, 30))]
+
+    sched = [t.cast(fincore.PriceAdjustedPayment, x) for x in _get_american_payments(**kwa)]
+
+    assert sum(x.pla for x in sched) <= sum(x.pla for x in ref)
+    assert sum(x.amort for x in sched) == kwa['principal']
+    assert sched[-1].bal == _0
+
 def test_wont_depend_on_a_backend_that_pads_the_index_series():
     '''
     The calculation cannot change because the backend pads the index series, or does not.
