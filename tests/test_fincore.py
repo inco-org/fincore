@@ -6949,8 +6949,9 @@ def test_will_defer_price_level_adjustment_on_daily_returns():
     regular payment on 08/07 collects them: "opla" zeroes out, and the end-of-day balance returns to the nominal principal plus the
     day's own return.
 
-    The pinned values come from the engine itself. The payments table does not match them to the cent – the two engines
-    diverge by construction in the intra-period accumulation of the IPCA – but the conservations are the same.
+    The pinned values come from the engine itself. The prepayment measures the correction up to its eve, the stretch
+    the payments table charges, so the deferred amount is the "pla" the payments table leaves unsettled; the day of the
+    prepayment itself belongs to the next stretch, and shows up in "opla" as that day's own adjustment.
     '''
 
     kwa = _kwa_cri_ipa()
@@ -6965,8 +6966,8 @@ def test_will_defer_price_level_adjustment_on_daily_returns():
     # Prepayment day: no principal amortized, interest zeroed out, and the deferred amount stays in the balance.
     assert drs[datetime.date(2026, 8, 3)].op == decimal.Decimal('6000000.00')
     assert drs[datetime.date(2026, 8, 3)].oi == _0
-    assert drs[datetime.date(2026, 8, 3)].opla == decimal.Decimal('6605.58')
-    assert drs[datetime.date(2026, 8, 3)].bal == decimal.Decimal('6008435.75')
+    assert drs[datetime.date(2026, 8, 3)].opla == decimal.Decimal('6295.70')
+    assert drs[datetime.date(2026, 8, 3)].bal == decimal.Decimal('6008125.77')
 
     # Next regular payment: collects the deferred amount, and the balance returns to the nominal plus the day's return.
     assert drs[datetime.date(2026, 8, 7)].opla == _0
@@ -6997,16 +6998,93 @@ def test_will_lock_interest_and_adjustment_on_daily_returns():
     # The locking one: the value comes entirely out of the principal, and the period's interest stays due, in the balance.
     assert drs[datetime.date(2026, 7, 20)].op == decimal.Decimal('5950000.00')
     assert drs[datetime.date(2026, 7, 20)].oi == decimal.Decimal('23825.55')
-    assert drs[datetime.date(2026, 7, 20)].bal == decimal.Decimal('5980287.59')
+    assert drs[datetime.date(2026, 7, 20)].bal == decimal.Decimal('5979977.85')
 
     # The collecting one: settles the locked interest and the correction, and applies the remainder against the nominal principal.
-    assert drs[datetime.date(2026, 8, 3)].op == decimal.Decimal('5858333.70')
+    assert drs[datetime.date(2026, 8, 3)].op == decimal.Decimal('5857715.65')
     assert drs[datetime.date(2026, 8, 3)].oi == _0
-    assert drs[datetime.date(2026, 8, 3)].bal == decimal.Decimal('5860420.92')
+    assert drs[datetime.date(2026, 8, 3)].bal == decimal.Decimal('5859802.65')
 
     # The next regular payment charges only its own period.
     assert drs[datetime.date(2026, 8, 7)].opla == _0
-    assert drs[datetime.date(2026, 8, 7)].bal - drs[datetime.date(2026, 8, 7)].value == decimal.Decimal('5858333.70')
+    assert drs[datetime.date(2026, 8, 7)].bal - drs[datetime.date(2026, 8, 7)].value == decimal.Decimal('5857715.65')
+
+def test_will_close_the_daily_returns_with_the_payments_table_on_prepayments():
+    '''
+    The daily returns of a schedule with prepayments add up to what its payments table charges, interest and correction.
+
+    A prepayment measures the correction of the balance up to its eve, the stretch that closes on it, as the interest
+    does: the interest accrued on the day of the prepayment is only registered after it. Measuring the correction up to
+    the day itself handed one day of the next stretch to the prepayment – deferred, when the prepayment fell short of
+    the correction, or amortised less principal, when it did not – and the next stretch counted that day again. The
+    leak did not depend on the value prepaid, and never closed on a Bullet, which has no regular payment to renormalise.
+
+    Three cases: the Bullet "Solve - CR Sênior" with its prepayments, which leaked R$ 1,157.50 of interest and R$ 68.31
+    of correction over its life; and the two prepayments of the CRI IPA, one locking interest and correction, the other
+    collecting them, which leaked R$ 201.80.
+    '''
+
+    kwa = _kwa_solve()
+
+    kwa['insertions'] = _ins_solve()
+
+    sched = list(_get_bullet_payments(**kwa))
+
+    kwa = {k: v for k, v in _kwa_solve().items() if k not in ('gain_output', 'calc_date', 'tax_exempt')}
+
+    kwa['insertions'] = _ins_solve()
+
+    days = [t.cast(fincore.PriceAdjustedDailyReturn, x) for x in _get_bullet_daily_returns(**kwa)]
+
+    assert abs(sum(x.value for x in days) - sum(x.gain for x in sched)) <= _CENTI * 30
+    assert abs(sum(x.pla for x in days) - sum(t.cast(fincore.PriceAdjustedPayment, x).pla for x in sched)) <= _CENTI * 30
+
+    kwa = _kwa_cri_ipa()
+
+    kwa['insertions'] = [
+        fincore.Amortization.Bare(date=datetime.date(2026, 7, 20), value=decimal.Decimal('50000'), amortizes_interest=False),
+        fincore.Amortization.Bare(date=datetime.date(2026, 8, 3), value=decimal.Decimal('150000'))
+    ]
+
+    sched = [t.cast(fincore.PriceAdjustedPayment, x) for x in _get_american_payments(**kwa)]
+    days = [t.cast(fincore.PriceAdjustedDailyReturn, x) for x in _get_american_daily_returns(**kwa)]
+
+    assert abs(sum(x.value + x.pla for x in days) - sum(x.gain + x.pla for x in sched)) <= _CENTI * 30
+
+def test_wont_count_the_accumulated_daily_price_level_adjustment_twice_on_prepayments():
+    '''
+    Accumulated adjustment on a monthly flow, on the daily returns. Refer to "_kwa_american_accumulated_ipca", and to
+    "[JANELA-ACUMULADA]" in "fincore.get_daily_returns".
+
+    Daily mirror of "test_wont_move_the_total_accumulated_price_level_adjustment_with_a_token_prepayment" and of
+    "test_wont_exceed_the_accumulated_price_level_adjustment_with_prepayments". Spreading the successor's whole window
+    over the period handed each prepayment the accumulation since issuance, and the deferral composed it again: a
+    prepayment of one cent moved the daily correction from 163 thousand to as much as 249 thousand. The daily
+    correction now adds up to the payments table's, with a token prepayment at the anniversary, mid-period, and on the
+    eve of the next anniversary, and with three prepayments that amortise principal.
+    '''
+
+    ref = [t.cast(fincore.PriceAdjustedDailyReturn, x) for x in _get_american_daily_returns(**_kwa_american_accumulated_ipca())]
+    tot = sum(x.pla for x in ref)
+
+    for day in (datetime.date(2021, 3, 15), datetime.date(2021, 3, 30), datetime.date(2021, 4, 14)):
+        kwa = _kwa_american_accumulated_ipca()
+
+        kwa['insertions'] = [fincore.Amortization.Bare(date=day, value=decimal.Decimal('0.01'))]
+
+        days = [t.cast(fincore.PriceAdjustedDailyReturn, x) for x in _get_american_daily_returns(**kwa)]
+
+        assert abs(sum(x.pla for x in days) - tot) <= _CENTI * 30
+
+    kwa = _kwa_american_accumulated_ipca()
+
+    kwa['insertions'] = [fincore.Amortization.Bare(date=x, value=decimal.Decimal('100000')) for x in (datetime.date(2020, 9, 30), datetime.date(2021, 2, 26), datetime.date(2021, 7, 30))]
+
+    sched = [t.cast(fincore.PriceAdjustedPayment, x) for x in _get_american_payments(**kwa)]
+    days = [t.cast(fincore.PriceAdjustedDailyReturn, x) for x in _get_american_daily_returns(**kwa)]
+
+    assert abs(sum(x.pla for x in days) - sum(x.pla for x in sched)) <= _CENTI * 30
+    assert abs(sum(x.value for x in days) - sum(x.gain for x in sched)) <= _CENTI * 30
 # }}}
 
 # Monthly payments schedule vs. daily returns. {{{
