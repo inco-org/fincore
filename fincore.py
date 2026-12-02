@@ -2789,7 +2789,44 @@ def get_daily_returns(
                     kwb['shift'] = pla.shift
                     kwb['ratio'] = _1
 
-                    if (obj := backend.calculate_ipca_factor(**kwb)).mem:
+                    # [JANELA-ACUMULADA], the daily side.
+                    #
+                    # On a window of more than one month, an advancement splits the period in stretches, and each
+                    # stretch takes the factor "get_payments_table" gives to the entry that closes it: the stretch
+                    # since the last advancement, for an advancement, and the window discounted of the accumulation up
+                    # to the last advancement, for the regular payment. Spreading the whole window over the period, as
+                    # below, would hand the advancement the accumulation since issuance, and the deferral of phase B.1
+                    # would compose it again with the successor's – the correction counted twice. Refer to the
+                    # comment of the same marker in "get_payments_table".
+                    #
+                    # Nothing moves without an advancement before the regular payment, nor on a window of one month.
+                    #
+                    num = next(j for j, x in enumerate(amortizations) if x is amort1)
+                    anc = next((x.date for x in reversed(amortizations[:num]) if type(x) is Amortization.Bare), lst[0].date)
+
+                    if pla.period > 1 and anc != lst[0].date:
+                        bse = t.cast(datetime.date, pla.base_date)  # The base date of a price level adjustment is optional in the dataclass, and set here.
+                        cut = [x for x in amortizations[:num] if type(x) is Amortization.Bare and amort0.date < x.date]
+
+                        for ent0, ent1 in itertools.pairwise([amort0, *cut, amort1]):
+                            if type(ent1) is Amortization.Bare:
+                                pos = next(j for j, x in enumerate(amortizations) if x is ent1)
+                                prv = next((x.date for x in reversed(amortizations[:pos]) if type(x) is Amortization.Bare), lst[0].date)
+                                val = _pl_stretch(backend, lst[0].date, bse, pla.shift, prv, ent1.date).value
+
+                            else:
+                                val = max(backend.calculate_ipca_factor(**kwb).value, _1) / max(_pl_cumulative(backend, lst[0].date, bse, pla.shift, anc).value, _1)
+
+                            fac = calculate_interest_factor(max(val, _1) - _1, _1 / decimal.Decimal(max((ent1.date - ent0.date).days, 1)), False)
+
+                            while dt0 < ent1.date:
+                                acc = acc * fac
+
+                                yield acc
+
+                                dt0 += datetime.timedelta(days=1)
+
+                    elif (obj := backend.calculate_ipca_factor(**kwb)).mem:
                         fac = max(obj.value, _1) - _1
                         fac = calculate_interest_factor(fac, _1 / decimal.Decimal(dct), False)
 
@@ -3047,7 +3084,15 @@ def get_daily_returns(
             #
             else:
                 ent = t.cast(Amortization.Bare, tup[1])  # Mypy can't infer the type of the "ent" variable here.
-                fac = regs.correction.deferred_factor * facs.correction.value  # Factor of the period, composed with what was deferred.
+
+                # The correction is measured up to the eve, "prev_value", throughout this block. Phase B.0 has already
+                # multiplied in the factor of today, which belongs to the stretch that starts here, and that stretch
+                # counts it again once the factors are renormalised below. The interest makes the same cut: what
+                # accrues today is only registered after this block. Taking "value" here handed one day of the next
+                # stretch to the advancement, deferred or settled, and the leak never closed on a Bullet. Refer to
+                # "test_will_close_the_daily_returns_with_the_payments_table_on_prepayments".
+                #
+                fac = regs.correction.deferred_factor * facs.correction.prev_value  # Factor of the period, composed with what was deferred.
 
                 # The adjustment of the period accrues over the balance in force, and not over the amortised
                 # slice – the adjustment follows the balance, and the principal that leaves is nominal. Honours the
@@ -3055,16 +3100,16 @@ def get_daily_returns(
                 # advancement to the point of leaving nothing for the whole adjustment, what is missing is deferred.
                 #
                 if ent.amortizes_interest:
-                    if ent.value != Amortization.Bare.MAX_VALUE and ent.value > _Q(calc_balance(facs.correction.value)):  # Check if the irregular payment value doesn't exceed the remaining balance.
-                        raise Exception(f'the value of the amortization, {ent.value}, is greater than the remaining balance of the loan, {_Q(calc_balance(facs.correction.value))}')
+                    if ent.value != Amortization.Bare.MAX_VALUE and ent.value > _Q(calc_balance(facs.correction.prev_value)):  # Check if the irregular payment value doesn't exceed the remaining balance.
+                        raise Exception(f'the value of the amortization, {ent.value}, is greater than the remaining balance of the loan, {_Q(calc_balance(facs.correction.prev_value))}')
 
-                    v00 = min(ent.value, calc_balance(facs.correction.value))  # Ensures that the value of the advance does not exceed the remaining balance of the loan.
+                    v00 = min(ent.value, calc_balance(facs.correction.prev_value))  # Ensures that the value of the advance does not exceed the remaining balance of the loan.
                     v01 = min(v00, regs.interest.accrued - regs.interest.settled.total)  # Interest actually settled, bounded by the amount the advance.
-                    v02 = min(v00 - v01, calc_adjustment(facs.correction.value))  # Adjustment actually settled, bounded by the amount left over.
+                    v02 = min(v00 - v01, calc_adjustment(facs.correction.prev_value))  # Adjustment actually settled, bounded by the amount left over.
                     v03 = v00 - v01 - v02  # Amount due after amortizing interest and correction: the nominal principal to amortize.
 
                     # If the adjustment was not settled whole, defer the factor and credit what was paid of it.
-                    if v02 < calc_adjustment(facs.correction.value):
+                    if v02 < calc_adjustment(facs.correction.prev_value):
                         regs.correction.deferred_factor = fac
                         regs.correction.settled = regs.correction.settled + v02
 
@@ -3096,7 +3141,7 @@ def get_daily_returns(
                     v01 = v02 = _0  # No interest, no adjustment.
                     v03 = ent.value  # Nominal principal to amortize.
 
-                    regs.correction.locked = calc_adjustment(facs.correction.value)
+                    regs.correction.locked = calc_adjustment(facs.correction.prev_value)
                     regs.correction.deferred_factor = _1
                     regs.correction.settled = _0
 
