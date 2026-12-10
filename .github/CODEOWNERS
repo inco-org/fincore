@@ -1,0 +1,5 @@
+# Review by the devs team is required on every file. The organization's
+# Base ruleset requires Code Owner review, which had no effect without this
+# file. Whoever bypasses the ruleset (owners and repository Admins) still
+# does. Approved by the CTO, Rafael Viotti, in #segurança on 2026-12-10.
+*       @inco-org/devs
