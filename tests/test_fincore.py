@@ -5850,6 +5850,22 @@ def test_wont_create_late_payment_with_unknown_tax_rule():
 
     with pytest.raises(typeguard.TypeCheckError):
         fincore.get_late_payment(**kwa)
+
+def test_will_log_unpublished_savings_index_as_info(caplog):
+    '''A Savings period starting today or later has no index published yet: the missing index is logged as INFO.'''
+
+    with caplog.at_level(logging.INFO, logger='fincore'):
+        assert fincore.InMemoryBackend().calculate_savings_factor(datetime.date(2077, 1, 1), datetime.date(2077, 2, 1)).mem == []
+
+    assert caplog.record_tuples == [('fincore', logging.INFO, 'no Savings indexes found between 2077-01-01 and 2077-02-01')]
+
+def test_will_log_missing_past_savings_index_as_warning(caplog):
+    '''A Savings period that started in the past should have its index published: the missing index is logged as WARNING.'''
+
+    with caplog.at_level(logging.INFO, logger='fincore'):
+        assert fincore.InMemoryBackend().calculate_savings_factor(datetime.date(2010, 1, 1), datetime.date(2010, 2, 1)).mem == []
+
+    assert caplog.record_tuples == [('fincore', logging.WARNING, 'no Savings indexes found between 2010-01-01 and 2010-02-01')]
 # }}}
 
 # Daily returns. {{{

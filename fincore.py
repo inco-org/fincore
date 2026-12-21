@@ -1131,8 +1131,15 @@ class IndexStorageBackend:
 
                     _LOG.debug(x)
 
-            if not mem:
-                _LOG.warning(f'no Savings indexes found between {ini.year:04d}-{ini.month:02d} and {end.year:04d}-{end.month:02d}')
+            # A period starting today or later has no index published yet, which is expected in a schedule projected
+            # up to maturity, so its absence is logged as INFO. A period that started in the past should have its index
+            # published, and the absence is a WARNING.
+            #
+            if not mem and ini < datetime.date.today():
+                _LOG.warning(f'no Savings indexes found between {ini} and {end}')
+
+            elif not mem:
+                _LOG.info(f'no Savings indexes found between {ini} and {end}')
 
             return types.SimpleNamespace(value=fac, mem=mem, amount=len(mem))
 
