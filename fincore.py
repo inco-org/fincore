@@ -212,6 +212,9 @@ _BRAZIL_TAX_BRACKETS = [
     (720, sys.maxsize, decimal.Decimal('0.15'))
 ]
 
+# Withheld from individuals on the LCI, CRI, LCA, CRA and LIG issued and paid in from 2027 on (Law nº 15.588/2026, art. 36).
+_BRAZIL_FIXED_TAX_RATE = decimal.Decimal('0.05')
+
 # Variable rate indexes.
 _VR_INDEX = t.Literal['CDI', 'Poupança']
 
@@ -232,6 +235,9 @@ _GAIN_OUTPUT_MODE = t.Literal['current', 'deferred', 'settled']
 
 # First DCT rule.
 _FIRST_DCT_RULE = t.Literal['30', '31', 'AUTO']
+
+# Revenue tax rule: the brackets by term, or the fixed rate.
+_TAX_RULE = t.Literal['REGRESSIVE', 'FIXED']
 
 # Helpers. {{{
 @typeguard.typechecked
@@ -1535,6 +1541,7 @@ def get_payments_table(
     capitalisation: _CAPITALISATION = '360',
     calc_date: t.Optional[CalcDate] = None,
     tax_exempt: t.Optional[bool] = False,
+    tax_rule: _TAX_RULE = 'REGRESSIVE',
     first_dct_rule: _FIRST_DCT_RULE = 'AUTO',
     gain_output: _GAIN_OUTPUT_MODE = 'current'
 ) -> t.Generator[Payment, None, None]:
@@ -1578,6 +1585,10 @@ def get_payments_table(
         Useful to know the position of a loan on a given date. Avoids unnecessary payment calculation.
 
       • "tax_exempt", when true, indicates that the payments are tax-exempt.
+
+      • "tax_rule", the revenue tax rule, as in "calculate_revenue_tax". "REGRESSIVE", the default, applies the
+        brackets counted from the start of the schedule. "FIXED" applies the fixed rate. A tax-exempt loan takes no fixed
+        rate.
 
       • "first_dct_rule", configures one of three rules for the fist DCT.
 
@@ -1701,6 +1712,9 @@ def get_payments_table(
 
     if len({x.date for x in amortizations if type(x) is Amortization}) != sum(type(x) is Amortization for x in amortizations):
         raise ValueError('amortization dates must be unique.')
+
+    if tax_exempt and tax_rule == 'FIXED':
+        raise ValueError('a tax-exempt loan takes no fixed tax rate')
 
     for i, x in enumerate(amortizations):
         if type(x) is Amortization:
@@ -2181,7 +2195,7 @@ def get_payments_table(
             # Amortizes principal, does not incorporate interest.
             if pmt.amort and ent1.amortizes_interest:
                 pmt.raw = pmt.amort + (y := regs.interest.settled.current)
-                pmt.tax = _0 if tax_exempt else y * calculate_revenue_tax(amortizations[0].date, due)
+                pmt.tax = _0 if tax_exempt else y * calculate_revenue_tax(amortizations[0].date, due, tax_rule)
 
             # Amortizes principal, incorporates interest.
             elif pmt.amort:
@@ -2191,7 +2205,7 @@ def get_payments_table(
             # Does not amortize principal, does not incorporate interest.
             elif ent1.amortizes_interest:
                 pmt.raw = regs.interest.settled.current
-                pmt.tax = _0 if tax_exempt else pmt.raw * calculate_revenue_tax(amortizations[0].date, due)
+                pmt.tax = _0 if tax_exempt else pmt.raw * calculate_revenue_tax(amortizations[0].date, due, tax_rule)
 
             # Does not amortize principal, incorporates interest.
             else:
@@ -2230,7 +2244,7 @@ def get_payments_table(
                     regs.correction.locked = _0
 
                 pmt.raw = pmt.raw + pmt.pla
-                pmt.tax = _0 if tax_exempt else pmt.tax + pmt.pla * calculate_revenue_tax(amortizations[0].date, due)
+                pmt.tax = _0 if tax_exempt else pmt.tax + pmt.pla * calculate_revenue_tax(amortizations[0].date, due, tax_rule)
 
             # The balance comes AFTER the correction, and not before: the registers of deferred adjustment are only
             # cleared once the payment above collects it, and a balance measured before that still discounts a credit
@@ -2252,14 +2266,14 @@ def get_payments_table(
                 pmt.gain = regs.interest.current
 
             pmt.raw = pmt.amort + (y := regs.interest.settled.current)
-            pmt.tax = _0 if tax_exempt else y * calculate_revenue_tax(amortizations[0].date, due)
+            pmt.tax = _0 if tax_exempt else y * calculate_revenue_tax(amortizations[0].date, due, tax_rule)
 
             if vir and vir.code == 'IPCA':
                 pmt = t.cast(PriceAdjustedPayment, pmt)
 
                 pmt.pla = v02
                 pmt.raw = pmt.raw + pmt.pla
-                pmt.tax = _0 if tax_exempt else pmt.tax + pmt.pla * calculate_revenue_tax(amortizations[0].date, due)
+                pmt.tax = _0 if tax_exempt else pmt.tax + pmt.pla * calculate_revenue_tax(amortizations[0].date, due, tax_rule)
 
             pmt.bal = calc_balance(f_c.value)
 
@@ -2805,10 +2819,11 @@ def get_daily_returns(
                     anc = next((x.date for x in reversed(amortizations[:num]) if type(x) is Amortization.Bare), lst[0].date)
 
                     if pla.period > 1 and anc != lst[0].date:
-                        bse = t.cast(datetime.date, pla.base_date)  # The base date of a price level adjustment is optional in the dataclass, and set here.
+                        bse = pla.base_date  # Optional in the dataclass, and narrowed by the test of the enclosing "if".
                         cut = [x for x in amortizations[:num] if type(x) is Amortization.Bare and amort0.date < x.date]
+                        seq: t.List[t.Union[Amortization, Amortization.Bare]] = [amort0, *cut, amort1]
 
-                        for ent0, ent1 in itertools.pairwise([amort0, *cut, amort1]):
+                        for ent0, ent1 in itertools.pairwise(seq):
                             if type(ent1) is Amortization.Bare:
                                 pos = next(j for j, x in enumerate(amortizations) if x is ent1)
                                 prv = next((x.date for x in reversed(amortizations[:pos]) if type(x) is Amortization.Bare), lst[0].date)
@@ -3284,10 +3299,18 @@ def get_daily_returns(
 
 # Public API. Helpers. {{{
 @typeguard.typechecked
-def calculate_revenue_tax(begin: datetime.date, end: datetime.date) -> decimal.Decimal:
-    '''Calculates tax for fixed income.'''
+def calculate_revenue_tax(begin: datetime.date, end: datetime.date, rule: _TAX_RULE = 'REGRESSIVE') -> decimal.Decimal:
+    '''
+    Calculates tax for fixed income.
 
-    if end > begin:
+    The "REGRESSIVE" rule takes the bracket of the term from "begin" to "end". The "FIXED" rule is the same rate for any
+    term, and ignores the dates.
+    '''
+
+    if rule == 'FIXED':
+        return _BRAZIL_FIXED_TAX_RATE
+
+    elif end > begin:
         dif = (end - begin).days
 
         for minimum, maximum, rate in _BRAZIL_TAX_BRACKETS:
@@ -3466,6 +3489,7 @@ def get_late_payment(
     apy: decimal.Decimal,  # Annual interest rate (spread).
     zero_date: datetime.date,  # Initial date of the payment schedule, for tax calculation.
     vir: t.Optional[VariableIndex] = None,  # Variable index.
+    tax_rule: _TAX_RULE = 'REGRESSIVE',  # Revenue tax rule, as in "calculate_revenue_tax".
 
     # Delay, fees and fines.
     fee_rate: decimal.Decimal = LatePayment.FEE_RATE,
@@ -3539,7 +3563,7 @@ def get_late_payment(
         o_1.no = in_pmt.no
         o_1.date = calc_date
         o_1.raw = in_pmt.amort + val
-        o_1.tax = _Q(val * calculate_revenue_tax(zero_date, calc_date))
+        o_1.tax = _Q(val * calculate_revenue_tax(zero_date, calc_date, tax_rule))
         o_1.net = o_1.raw - o_1.tax
         o_1.gain = in_pmt.gain
         o_1.amort = in_pmt.amort
@@ -3577,7 +3601,7 @@ def get_late_payment(
         o_2.no = in_pmt.no
         o_2.date = calc_date
         o_2.raw = v_4
-        o_2.tax = _Q(v_5 * calculate_revenue_tax(zero_date, calc_date))
+        o_2.tax = _Q(v_5 * calculate_revenue_tax(zero_date, calc_date, tax_rule))
         o_2.net = o_2.raw - o_2.tax
         o_2.gain = in_pmt.gain
         o_2.amort = in_pmt.amort

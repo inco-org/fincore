@@ -303,7 +303,7 @@ def _preprocess_custom(amortizations, insertions=[]):
 def _get_bullet_payments(
     principal, apy, zero_date, term, *,
     insertions=[], anniversary_date=None, vir=None, capitalisation='360',
-    tax_exempt=False, first_dct_rule='AUTO', calc_date=None, gain_output='current', verbose=True
+    tax_exempt=False, tax_rule='REGRESSIVE', first_dct_rule='AUTO', calc_date=None, gain_output='current', verbose=True
 ):
     kwa = {}
 
@@ -316,6 +316,7 @@ def _get_bullet_payments(
 
     kwa['calc_date'] = calc_date
     kwa['tax_exempt'] = tax_exempt
+    kwa['tax_rule'] = tax_rule
     kwa['first_dct_rule'] = first_dct_rule
     kwa['gain_output'] = gain_output
 
@@ -324,7 +325,7 @@ def _get_bullet_payments(
 def _get_american_payments(
     principal, apy, zero_date, term, *,
     insertions=[], anniversary_date=None, vir=None,
-    tax_exempt=False, amortizes_correction=True, first_dct_rule='AUTO', calc_date=None, gain_output='current'
+    tax_exempt=False, tax_rule='REGRESSIVE', amortizes_correction=True, first_dct_rule='AUTO', calc_date=None, gain_output='current'
 ):
     kwa = {}
 
@@ -337,6 +338,7 @@ def _get_american_payments(
 
     kwa['calc_date'] = calc_date
     kwa['tax_exempt'] = tax_exempt
+    kwa['tax_rule'] = tax_rule
     kwa['first_dct_rule'] = first_dct_rule
     kwa['gain_output'] = gain_output
 
@@ -545,6 +547,24 @@ def test_wont_create_sched_13():
 
     with pytest.raises(ValueError, match='amortization dates must be unique'):
         next(fincore.get_daily_returns(decimal.Decimal('222000'), decimal.Decimal('13.5'), tab))
+
+def test_wont_create_sched_14():
+    '''Fincore should fail to create a loan with an unknown tax rule.'''
+
+    ent0 = fincore.Amortization(date=datetime.date(2018, 1, 1))
+    ent1 = fincore.Amortization(date=datetime.date(2018, 5, 1), amortizes_interest=True)
+
+    with pytest.raises(typeguard.TypeCheckError):
+        next(fincore.get_payments_table(_1, _0, [ent0, ent1], tax_rule='EXEMPT'))  # type: ignore[arg-type]
+
+def test_wont_create_sched_15():
+    '''Fincore should fail to create a tax-exempt loan with a fixed tax rate.'''
+
+    ent0 = fincore.Amortization(date=datetime.date(2018, 1, 1))
+    ent1 = fincore.Amortization(date=datetime.date(2018, 5, 1), amortizes_interest=True)
+
+    with pytest.raises(ValueError, match='a tax-exempt loan takes no fixed tax rate'):
+        next(fincore.get_payments_table(_1, _0, [ent0, ent1], tax_exempt=True, tax_rule='FIXED'))
 # }}}
 
 # 🎈 Bullets. {{{
@@ -4411,6 +4431,81 @@ def test_will_return_net_output_correctly_1():
         assert x.bal == _0
 
     assert i == 1
+
+def test_will_return_net_output_with_fixed_tax_rule_1():
+    '''
+    Tests the engine output with a fixed tax rate, instead of the regressive brackets.
+
+    Same operation as "test_will_return_net_output_correctly_1", taxed at 5%: the rate the CRI and the CRA issued from
+    2027 on pay, by the Law nº 15.588/2026, art. 36. The brackets would charge 17.5% over the 365 days of the schedule.
+    '''
+
+    kwa = {}
+
+    kwa['principal'] = decimal.Decimal('120000')
+    kwa['apy'] = decimal.Decimal('12')
+    kwa['zero_date'] = datetime.date(2022, 1, 1)
+    kwa['term'] = 12
+    kwa['tax_rule'] = 'FIXED'
+
+    for i, x in enumerate(_get_bullet_payments(**kwa), 1):
+        assert x.gain == decimal.Decimal('14611.71')
+        assert x.raw == decimal.Decimal('134611.71')
+        assert x.tax == decimal.Decimal('730.59')
+        assert x.net == decimal.Decimal('133881.12')
+
+    assert i == 1
+
+def test_will_return_net_output_with_fixed_tax_rule_2():
+    '''
+    The fixed tax rate also applies to the price level adjustment.
+
+    Same operation as "test_will_create_bullet_ipca_1a", taxed at 5%. With no spread, the whole tax is over the
+    adjustment: 5% of 17,510.84.
+    '''
+
+    kwa = {}
+
+    kwa['principal'] = decimal.Decimal('176000')
+    kwa['apy'] = _0
+    kwa['zero_date'] = datetime.date(2022, 10, 24)
+    kwa['term'] = 120
+    kwa['vir'] = fincore.VariableIndex('IPCA')
+    kwa['tax_rule'] = 'FIXED'
+
+    for i, x in enumerate(_get_bullet_payments(**kwa), 1):
+        x = t.cast(fincore.PriceAdjustedPayment, x)
+
+        assert x.pla == decimal.Decimal('17510.84')
+        assert x.raw == decimal.Decimal('193510.84')
+        assert x.tax == decimal.Decimal('875.54')
+        assert x.net == decimal.Decimal('192635.30')
+
+    assert i == 1
+
+def test_will_return_net_output_with_fixed_tax_rule_3():
+    '''
+    The fixed tax rate over every row of a schedule with interest, adjustment, and a prepayment.
+
+    Same operation and prepayment as "test_will_create_american_ipca_2", taxed at 5%. The gross values do not change,
+    and the tax of each row is 5% of what it pays beyond principal, interest and adjustment, the prepayment included.
+    '''
+
+    kwa = _kwa_cri_ipa()
+    rate = decimal.Decimal('0.05')
+
+    kwa['insertions'] = [fincore.Amortization.Bare(date=datetime.date(2026, 8, 3), value=decimal.Decimal('97224.53'))]
+
+    base = list(_get_american_payments(**kwa))
+    sched = list(_get_american_payments(**kwa, tax_rule='FIXED'))
+
+    assert [x.raw for x in sched] == [x.raw for x in base]
+
+    for x in sched:
+        assert abs(x.tax - (x.raw - x.amort) * rate) <= _CENTI
+        assert x.net == x.raw - x.tax
+
+    assert sched[1].tax == decimal.Decimal('2899.29')  # The prepayment: 5% of 49,625.40 of interest and 8,360.43 of adjustment.
 # }}}
 
 # Interest visualization modes. {{{
@@ -5303,6 +5398,16 @@ def test_wont_calculate_revenue_tax():
 def test_will_calculate_revenue_tax(begin_date, end_date, tax):
     assert fincore.calculate_revenue_tax(begin_date, end_date) == tax
 
+@pytest.mark.parametrize('begin_date, end_date', [
+    (_NOW, _NOW + datetime.timedelta(days=1)),
+    (_NOW, _NOW + datetime.timedelta(days=2000)),
+    (_NOW, _NOW)
+])
+def test_will_calculate_revenue_tax_fixed(begin_date, end_date):
+    '''The fixed rule is 5% for any term, and ignores the dates.'''
+
+    assert fincore.calculate_revenue_tax(begin_date, end_date, 'FIXED') == decimal.Decimal('0.05')
+
 @pytest.mark.parametrize('term, iof', [(1, decimal.Decimal('0.50741')), (12, decimal.Decimal('1.88'))])
 def test_will_calculate_iof(term, iof):
     assert fincore.calculate_iof(datetime.date(2022, 1, 1), term) == iof
@@ -5663,6 +5768,88 @@ def test_will_create_late_payment_ipca():
         assert out.tax == decimal.Decimal('23.19')
         assert out.net == decimal.Decimal('1220.41')
         assert out.bal == pmt.bal
+
+def test_will_create_late_payment_pre_360_with_fixed_tax_rule():
+    '''
+    Same as "test_will_create_late_payment_pre_360_1", taxed at a fixed 5%: 5% of the 2,321.50 of interest, penalty and
+    fine, instead of the 17.5% bracket.
+    '''
+
+    pmt = fincore.LatePayment()
+    kwa = {}
+
+    # Given.
+    pmt.date = datetime.date(2021, 10, 1)
+    pmt.bal = _0
+    pmt.raw = decimal.Decimal('11118.06')
+    pmt.amort = decimal.Decimal('10000')
+    pmt.gain = decimal.Decimal('1118.06')
+
+    kwa['in_pmt'] = pmt
+    kwa['apy'] = decimal.Decimal('15')
+    kwa['zero_date'] = datetime.date(2021, 1, 1)
+    kwa['calc_date'] = datetime.date(2022, 1, 25)
+    kwa['tax_rule'] = 'FIXED'
+
+    # When.
+    out = fincore.get_late_payment(**kwa)
+
+    # Then.
+    assert out.raw == decimal.Decimal('12321.50')
+    assert out.tax == decimal.Decimal('116.08')
+    assert out.net == decimal.Decimal('12205.42')
+
+def test_will_create_late_payment_ipca_with_fixed_tax_rule():
+    '''Same as "test_will_create_late_payment_ipca", taxed at a fixed 5%: 5% of the 132.49 of interest, penalty and fine.'''
+
+    pmt = fincore.LatePriceAdjustedPayment()
+    pla = fincore.PriceLevelAdjustment('IPCA')
+    sns = types.SimpleNamespace(value=decimal.Decimal('-0.001'), mem=[])
+    kwa = {}
+
+    pla.base_date = datetime.date(2022, 1, 1)
+    pla.period = 1
+    pla.shift = 'M-1'
+    pla.amortizes_adjustment = True
+
+    # Given.
+    pmt.date = datetime.date(2021, 10, 1)
+    pmt.bal = _0
+    pmt.raw = decimal.Decimal('1123.72')
+    pmt.amort = decimal.Decimal('1111.11')
+    pmt.gain = decimal.Decimal('12.61')
+    pmt.pla = _0
+
+    kwa['in_pmt'] = pmt
+    kwa['apy'] = decimal.Decimal('14.5')
+    kwa['zero_date'] = datetime.date(2021, 1, 1)
+    kwa['calc_date'] = datetime.date(2022, 1, 25)
+    kwa['vir'] = fincore.VariableIndex('IPCA')
+    kwa['pla_operations'] = [(kwa['calc_date'], True, pla)]
+    kwa['tax_rule'] = 'FIXED'
+
+    with unittest.mock.patch('fincore.IndexStorageBackend.calculate_ipca_factor', return_value=sns):
+        # When.
+        out = t.cast(fincore.LatePriceAdjustedPayment, fincore.get_late_payment(**kwa))
+
+        # Then.
+        assert out.raw == decimal.Decimal('1243.60')
+        assert out.tax == decimal.Decimal('6.62')
+        assert out.net == decimal.Decimal('1236.98')
+
+def test_wont_create_late_payment_with_unknown_tax_rule():
+    '''An unknown tax rule is refused.'''
+
+    kwa = {}
+
+    kwa['in_pmt'] = fincore.LatePayment()
+    kwa['apy'] = decimal.Decimal('6')
+    kwa['zero_date'] = datetime.date(2021, 1, 1)
+    kwa['calc_date'] = datetime.date(2022, 1, 25)
+    kwa['tax_rule'] = 'EXEMPT'
+
+    with pytest.raises(typeguard.TypeCheckError):
+        fincore.get_late_payment(**kwa)
 # }}}
 
 # Daily returns. {{{
